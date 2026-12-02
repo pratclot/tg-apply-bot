@@ -539,7 +539,15 @@ def _extract_linkedin_apply_info(page_html: str) -> tuple[bool, str | None]:
 
     # Strip the job description body so prose like "easy apply process" cannot spoof Easy Apply.
     chrome_html = _LINKEDIN_DESC_RE.sub("", page_html).lower()
-    if 'data-is-offsite-apply="true"' in chrome_html or "externalapply" in chrome_html:
+    if any(
+        bad in chrome_html
+        for bad in (
+            'data-is-offsite-apply="true"',
+            "externalapply",
+            "offsite-apply",
+            "apply-link-offsite",
+        )
+    ):
         return False, None
     if any(
         marker in chrome_html

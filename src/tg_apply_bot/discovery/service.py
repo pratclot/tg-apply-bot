@@ -9,8 +9,13 @@ from dataclasses import dataclass, field
 
 from tg_apply_bot.config import AppConfig
 from tg_apply_bot.discovery.matcher import heuristic_score, passes_prefilter, score_candidate
-from tg_apply_bot.discovery.sources import fetch_all_sources, resolve_candidates_original_urls
+from tg_apply_bot.discovery.sources import (
+    fetch_all_sources,
+    is_aggregator_url,
+    resolve_candidates_original_urls,
+)
 from tg_apply_bot.facades.base import TailoringProvider
+from tg_apply_bot.models import DiscoveredJobCandidate
 from tg_apply_bot.store import JobStore
 from tg_apply_bot.usage import reset_usage_context, set_usage_context
 
@@ -133,6 +138,57 @@ class DiscoveryService:
                 return summary
             finally:
                 self._is_scanning = False
+
+    async def sanitize_existing_aggregator_jobs(self, client=None) -> dict[str, int]:
+        """Re-resolve or dismiss existing active bank jobs pointing to aggregators."""
+        rows = [
+            row
+            for row in self._store.list_active_discovered_jobs()
+            if is_aggregator_url(row.get("url") or "")
+        ]
+        if not rows:
+            return {"checked": 0, "kept": 0, "resolved": 0, "dismissed": 0}
+
+        cands = [
+            DiscoveredJobCandidate(
+                job_key=row["job_key"],
+                source=row.get("source") or "",
+                external_id=row.get("external_id") or "",
+                url=row["url"],
+                company=row.get("company") or "",
+                title=row.get("title") or "",
+                location=row.get("location") or "",
+                description=row.get("description") or "",
+            )
+            for row in rows
+        ]
+        resolved_list = await resolve_candidates_original_urls(cands, client=client)
+        by_identity: dict[tuple[str, str], DiscoveredJobCandidate] = {}
+        by_key: dict[str, DiscoveredJobCandidate] = {}
+        for item in resolved_list:
+            by_key[item.job_key] = item
+            if item.external_id:
+                by_identity[(item.source, item.external_id)] = item
+
+        kept = 0
+        resolved = 0
+        dismissed = 0
+        for row in rows:
+            match = by_key.get(row["job_key"])
+            if match is None and row.get("external_id"):
+                match = by_identity.get((row.get("source") or "", row["external_id"]))
+            if match is None:
+                if self._store.mark_discovered_status(row["job_key"], "dismissed"):
+                    dismissed += 1
+            elif match.url != row["url"]:
+                if self._store.update_discovered_url(row["job_key"], match.url, match.job_key):
+                    resolved += 1
+            else:
+                kept += 1
+
+        stats = {"checked": len(rows), "kept": kept, "resolved": resolved, "dismissed": dismissed}
+        logger.info("Sanitized existing aggregator jobs: %s", stats)
+        return stats
 
     async def scheduler_loop(self) -> None:
         """Run discovery every `interval_hours` until cancelled."""

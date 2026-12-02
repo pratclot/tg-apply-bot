@@ -577,6 +577,41 @@ class JobStore:
     def list_pending_alerts(self, min_score: int, limit: int = 10) -> list[dict]:
         return self.list_discovered_jobs(status="new", limit=limit, min_score=min_score)
 
+    def list_active_discovered_jobs(self, limit: int = 500) -> list[dict]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT job_key, source, external_id, url, company, title, location,
+                       description, track, match_score, match_reason, status, prospect_id,
+                       discovered_at, alerted_at, prep_status, prep_error, target_email,
+                       cv_pdf_path, cover_letter_pdf_path, question_drafts_json, prepared_at
+                FROM discovered_jobs
+                WHERE status IN ('new', 'alerted')
+                ORDER BY discovered_at DESC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+            return [self._hydrate_discovered_row(r) for r in rows]
+
+    def update_discovered_url(self, old_job_key: str, new_url: str, new_job_key: str) -> bool:
+        with self._connect() as conn:
+            if new_job_key != old_job_key:
+                dup = conn.execute(
+                    "SELECT 1 FROM discovered_jobs WHERE job_key = ?", (new_job_key,)
+                ).fetchone()
+                if dup is not None:
+                    cur = conn.execute(
+                        "UPDATE discovered_jobs SET status = 'dismissed' WHERE job_key = ?",
+                        (old_job_key,),
+                    )
+                    return cur.rowcount > 0
+            cur = conn.execute(
+                "UPDATE discovered_jobs SET url = ?, job_key = ? WHERE job_key = ?",
+                (new_url, new_job_key, old_job_key),
+            )
+            return cur.rowcount > 0
+
     def mark_discovered_status(
         self, job_key: str, status: str, prospect_id: str | None = None
     ) -> bool:

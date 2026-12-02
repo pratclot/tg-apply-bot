@@ -660,3 +660,83 @@ async def test_resolve_candidates_linkedin_easy_apply_and_external_resolution():
     assert resolved[0].remote is True
     assert resolved[1].url == "https://boards.greenhouse.io/qonto/jobs/99"
     assert resolved[1].job_key == make_job_key("https://boards.greenhouse.io/qonto/jobs/99", "linkedin:333")
+
+
+@pytest.mark.anyio
+async def test_sanitize_existing_aggregator_jobs_cleans_old_linkedin_entries(tmp_path: Path):
+    from tg_apply_bot.discovery.service import DiscoveryService
+    from tg_apply_bot.store import JobStore
+
+    cfg = AppConfig()
+    cfg.runner.db_path = tmp_path / "jobs.db"
+    store = JobStore(cfg.runner.db_path)
+    svc = DiscoveryService(cfg, store, llm=AsyncMock())
+
+    # 1. Existing non-Easy-Apply Qonto LinkedIn job (real offsite-apply HTML pattern) -> dismissed
+    store.upsert_discovered_job(
+        job_key=make_job_key("https://www.linkedin.com/jobs/view/4488399162", "linkedin:4488399162"),
+        source="linkedin",
+        external_id="4488399162",
+        url="https://www.linkedin.com/jobs/view/4488399162",
+        company="Qonto",
+        title="Senior Android Engineer",
+        location="Berlin",
+        description="Android",
+        track="android",
+        match_score=90,
+        match_reason="good",
+    )
+    # 2. Existing LinkedIn Easy Apply -> kept
+    store.upsert_discovered_job(
+        job_key=make_job_key("https://www.linkedin.com/jobs/view/111", "linkedin:111"),
+        source="linkedin",
+        external_id="111",
+        url="https://www.linkedin.com/jobs/view/111",
+        company="EasyCo",
+        title="Android Engineer",
+        location="Berlin",
+        description="Kotlin",
+        track="android",
+        match_score=85,
+        match_reason="good",
+    )
+    # 3. Existing LinkedIn job with external ATS applyUrl -> updated to Greenhouse URL
+    store.upsert_discovered_job(
+        job_key=make_job_key("https://www.linkedin.com/jobs/view/333", "linkedin:333"),
+        source="linkedin",
+        external_id="333",
+        url="https://www.linkedin.com/jobs/view/333",
+        company="DirectCo",
+        title="Backend Engineer",
+        location="Berlin",
+        description="Go",
+        track="backend",
+        match_score=80,
+        match_reason="good",
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url.endswith("/jobPosting/4488399162"):
+            return httpx.Response(
+                200,
+                text='<div class="contextual-sign-in-modal" data-impression-id="public_jobs_apply-link-offsite_contextual-sign-in-modal"></div>',
+            )
+        if url.endswith("/jobPosting/111"):
+            return httpx.Response(200, text='<button class="apply-button">Easy Apply</button>')
+        if url.endswith("/jobPosting/333"):
+            return httpx.Response(
+                200,
+                text='<code id="applyUrl"><!--"https://boards.greenhouse.io/directco/jobs/77"--></code>',
+            )
+        return httpx.Response(404)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        stats = await svc.sanitize_existing_aggregator_jobs(client=client)
+
+    assert stats == {"checked": 3, "kept": 1, "resolved": 1, "dismissed": 1}
+    active = store.list_active_discovered_jobs()
+    active_urls = {j["company"]: j["url"] for j in active}
+    assert "Qonto" not in active_urls
+    assert active_urls["EasyCo"] == "https://www.linkedin.com/jobs/view/111"
+    assert active_urls["DirectCo"] == "https://boards.greenhouse.io/directco/jobs/77"

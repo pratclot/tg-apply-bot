@@ -1251,15 +1251,17 @@ class RunnerService:
 
         server = await asyncio.start_server(_client_cb, self._cfg.runner.host, self._cfg.runner.port)
         logger.info("RunnerService listening on http://%s:%d", self._cfg.runner.host, self._cfg.runner.port)
+        sanitize_task = asyncio.create_task(self.discovery.sanitize_existing_aggregator_jobs())
         scheduler_task = asyncio.create_task(self.discovery.scheduler_loop())
         prep_task = asyncio.create_task(self._prep_worker_loop())
         try:
             async with server:
                 await server.serve_forever()
         finally:
+            sanitize_task.cancel()
             scheduler_task.cancel()
             prep_task.cancel()
-            await asyncio.gather(scheduler_task, prep_task, return_exceptions=True)
+            await asyncio.gather(sanitize_task, scheduler_task, prep_task, return_exceptions=True)
 
 
 class RunnerClient:
