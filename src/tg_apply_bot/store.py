@@ -893,7 +893,7 @@ class JobStore:
                        target_email, cv_pdf_path, cover_letter_pdf_path, status,
                        description AS body_text, COALESCE(prepared_at, discovered_at) AS ts
                 FROM discovered_jobs
-                WHERE cv_pdf_path != '' OR status = 'applied'
+                WHERE (cv_pdf_path != '' AND status != 'dismissed') OR status = 'applied'
                 """
             ).fetchall()
             for row in d_rows:

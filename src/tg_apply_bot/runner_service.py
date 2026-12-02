@@ -17,6 +17,7 @@ import httpx
 from tg_apply_bot import get_commit_message, get_version_banner
 from tg_apply_bot.config import BROWSER_DRIVERS, LLM_PROVIDERS, AppConfig, save_local_override
 from tg_apply_bot.discovery import DiscoveryService
+from tg_apply_bot.discovery.sources import is_aggregator_url, resolve_candidates_original_urls
 from tg_apply_bot.facades.base import build_target_email
 from tg_apply_bot.facades.browser_hermes import HermesBrowserApplicant
 from tg_apply_bot.facades.llm_agy import AgyTailoringProvider, fetch_agy_models, fetch_agy_usage
@@ -28,7 +29,13 @@ from tg_apply_bot.factory import (
     build_tracker,
 )
 from tg_apply_bot.form_inspector import inspect_application_questions
-from tg_apply_bot.models import ApplicationStatus, JobProspect, ProgressEvent, TailoredMaterials
+from tg_apply_bot.models import (
+    ApplicationStatus,
+    DiscoveredJobCandidate,
+    JobProspect,
+    ProgressEvent,
+    TailoredMaterials,
+)
 from tg_apply_bot.pipeline import ApplicationPipeline
 from tg_apply_bot.store import JobStore
 from tg_apply_bot.usage import reset_usage_context, set_usage_context
@@ -381,11 +388,47 @@ class RunnerService:
             added += 1
         return added
 
+    async def _ensure_direct_discovered_job(self, job: dict) -> dict:
+        """Resolve aggregator/LinkedIn URLs before prep or apply, or dismiss & raise."""
+        url = str(job.get("url") or "")
+        if not is_aggregator_url(url):
+            return job
+        cand = DiscoveredJobCandidate(
+            job_key=job["job_key"],
+            source=str(job.get("source") or ""),
+            external_id=str(job.get("external_id") or ""),
+            url=url,
+            company=str(job.get("company") or ""),
+            title=str(job.get("title") or ""),
+            location=str(job.get("location") or ""),
+            description=str(job.get("description") or ""),
+        )
+        resolved = await resolve_candidates_original_urls([cand])
+        if not resolved:
+            self.store.mark_discovered_status(job["job_key"], "dismissed")
+            raise ValueError(
+                "Aggregator / non-Easy-Apply LinkedIn listing with no direct application URL."
+            )
+        item = resolved[0]
+        if item.url != url:
+            self.store.update_discovered_url(job["job_key"], item.url, item.job_key)
+            return self.store.get_discovered_job(item.job_key) or {
+                **job,
+                "url": item.url,
+                "job_key": item.job_key,
+            }
+        return job
+
     async def _prepare_discovered_job(self, job_key: str, *, force: bool = False) -> dict:
         """Prepare CV, cover letter, and prose question drafts for a bank job."""
         job = self.store.get_discovered_job(job_key)
         if not job:
             raise ValueError(f"Discovered job not found: {job_key}")
+        orig_url = str(job.get("url") or "")
+        job = await self._ensure_direct_discovered_job(job)
+        job_key = job["job_key"]
+        if str(job.get("url") or "") != orig_url:
+            force = True
 
         cv_path = str(job.get("cv_pdf_path") or "")
         if not force and job.get("prep_status") == "ready" and cv_path and Path(cv_path).exists():
@@ -1184,6 +1227,11 @@ class RunnerService:
                     updated = await self._prepare_discovered_job(job_key, force=force)
                     return 200, {"ok": True, "job": updated}
                 if action == "apply":
+                    try:
+                        job = await self._ensure_direct_discovered_job(job)
+                    except ValueError as exc:
+                        return 400, {"error": str(exc)}
+                    job_key = job["job_key"]
                     pid = uuid.uuid4().hex[:8]
                     track = str(payload.get("track") or job["track"] or "android")
                     raw_text = (
