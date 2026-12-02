@@ -1,0 +1,12 @@
+.env
+config.yaml
+config.local.yaml
+.venv/
+jobs.db
+jobs.db-*
+__pycache__/
+*.pyc
+.pytest_cache/
+*.egg-info/
+src/tg_apply_bot/_build_commit
+src/tg_apply_bot/_build_commit_msg

@@ -1,0 +1,89 @@
+telegram:
+  # Loaded from TG_BOT_TOKEN env var if omitted
+  bot_token: ""
+  # Loaded from TG_OWNER_USER_ID env var if omitted; ONLY this user can trigger applications
+  owner_user_id: 0
+  # Optional list of group chat IDs where the bot will listen (empty = any group it's in)
+  allowed_group_ids: []
+  # Pause in DM with a GIF preview and ask owner before clicking final Submit
+  require_submit_confirmation: true
+
+candidate:
+  name: "Jane Doe"
+  # Used for plus-addressed tracking emails; falls back to static if {slug} omitted
+  email_template: "jane.doe+{slug}{rand}@example.com"
+  # Optional selectable email aliases (e.g. Proton / PassInbox aliases)
+  email_aliases:
+    - "alias1@example.com"
+    - "alias2@example.com"
+  # Phone is ONLY used for web form fields, never rendered onto CV PDFs
+  phone: "+491700000000"
+  location: "Berlin, Germany"
+  work_authorization: "EU Blue Card (No sponsorship required)"
+  salary_expectation: "€85,000 gross/year"
+  github: "https://github.com/yourhandle"
+  linkedin: "https://www.linkedin.com/in/yourhandle"
+  achievements_path: "../job_search/candidate_achievements.md"
+  tracker_path: "../job_search/applications_tracker.md"
+  output_dir: "../job_search/generated_applications"
+  base_cvs:
+    android: "../job_search/CV8_Android.md"
+    backend: "../job_search/CV8_Backend.md"
+    platform: "../job_search/CV8_Platform.md"
+
+facades:
+  # Options: agy | gemini | openai_compatible | command
+  llm_provider: "agy"
+  # Optional model override (blank = agy default; for gemini e.g. gemini-3.8-flash)
+  llm_model: ""
+  agy_use_rtk: true
+  agy_effort: "medium"
+  llm_fallback_models:
+    - "gemini-3.7-flash"
+    - "gemini-3.6-flash"
+    - "gemini-3.5-flash"
+    - "gemini-4-hydrogen"
+  # Used when llm_provider is "command" (reads JSON on stdin, outputs JSON on stdout)
+  llm_command: ""
+
+  # Options: playwright | command
+  pdf_renderer: "playwright"
+  pdf_command: ""
+
+  # Options: agy | playwright | cdp
+  browser_driver: "agy"
+  # Set headless: false to watch locally, or true for background server
+  headless: true
+  # Optional Chrome DevTools Protocol URL if browser_driver: cdp (e.g. http://127.0.0.1:9222)
+  cdp_url: ""
+  # Video/GIF recording settings
+  record_video: true
+  gif_fps: 6
+  gif_width: 960
+
+runner:
+  host: "127.0.0.1"
+  port: 8765
+  db_path: "jobs.db"
+
+discovery:
+  enabled: true
+  interval_hours: 4.0
+  min_match_score: 60
+  use_llm_scoring: true
+  max_alerts_per_cycle: 10
+  max_llm_evals_per_cycle: 25
+  locations: ["berlin", "germany", "deutschland", "remote", "europe", "eu", "emea"]
+  include_keywords: ["android", "kotlin", "kmp", "mobile", "backend", "spring", "nestjs", "platform", "devops", "sre", "infrastructure", "kubernetes", "cloud"]
+  exclude_keywords: ["intern", "internship", "working student", "werkstudent", "apprentice", "ausbildung", "sales", "recruiter", "marketing", "account executive"]
+  greenhouse_boards: ["soundcloud", "deliveryhero", "traderepublic", "sumup", "n26", "scalable", "personio", "contentful", "taxfix", "raisin", "blinkist", "babbel", "flix", "automattic", "duckduckgo", "elevenlabs"]
+  lever_boards: []
+  ashby_boards: []
+  enable_arbeitnow: true
+  enable_remotive: true
+  enable_jobicy: true
+  enable_himalayas: true
+  enable_berlinstartupjobs: true
+  enable_linkedin: true
+  linkedin_queries: ["Android Kotlin", "Backend Engineer", "Platform DevOps SRE"]
+  linkedin_locations: ["Berlin, Germany", "Germany"]
