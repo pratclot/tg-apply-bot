@@ -530,6 +530,10 @@ class JobStore:
         cover_letter_pdf_path: str | None = None,
         question_drafts: list[dict] | None = None,
         prep_error: str | None = None,
+        company: str | None = None,
+        title: str | None = None,
+        location: str | None = None,
+        track: str | None = None,
     ) -> bool:
         sets = ["prep_status = ?"]
         params: list = [prep_status]
@@ -548,6 +552,18 @@ class JobStore:
         if prep_error is not None:
             sets.append("prep_error = ?")
             params.append(prep_error[:500])
+        if company is not None:
+            sets.append("company = ?")
+            params.append(company)
+        if title is not None:
+            sets.append("title = ?")
+            params.append(title)
+        if location is not None:
+            sets.append("location = ?")
+            params.append(location)
+        if track is not None:
+            sets.append("track = ?")
+            params.append(track)
         if prep_status == "ready":
             sets.append("prepared_at = ?")
             params.append(time.time())
@@ -556,6 +572,14 @@ class JobStore:
             cur = conn.execute(
                 f"UPDATE discovered_jobs SET {', '.join(sets)} WHERE job_key = ?",
                 tuple(params),
+            )
+            return cur.rowcount > 0
+
+    def update_discovered_track(self, job_key: str, track: str) -> bool:
+        with self._connect() as conn:
+            cur = conn.execute(
+                "UPDATE discovered_jobs SET track = ? WHERE job_key = ?",
+                (track, job_key),
             )
             return cur.rowcount > 0
 

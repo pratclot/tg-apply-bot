@@ -589,3 +589,179 @@ async def test_agy_telegram_oauth_relay(tmp_path: Path, monkeypatch) -> None:
     await bot.on_dm_message(update, SimpleNamespace())
     bot._client.submit_agy_auth.assert_awaited_once_with("4/CODE_FROM_TG", auth_id="abc123")
     assert bot._pending_auth_id == ""
+
+
+@pytest.mark.anyio
+async def test_prepare_prospect_kit_promotes_and_populates_metadata(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import json
+
+    cfg = _make_cfg(tmp_path)
+    service = RunnerService(cfg)
+
+    cv_pdf = tmp_path / "CV_Android_Acme.pdf"
+    cl_pdf = tmp_path / "CoverLetter_Android_Acme.pdf"
+    cv_pdf.write_bytes(b"%PDF-1.4 cv")
+    cl_pdf.write_bytes(b"%PDF-1.4 cl")
+
+    class _StubLlm:
+        async def parse_job(self, raw_text, page_text, url, default_track="android"):
+            return JobProspect(
+                job_id="j1",
+                url=url,
+                company="Acme Corp",
+                role="Senior Android Engineer",
+                location="Berlin",
+                track=default_track,
+            )
+
+        async def tailor_documents(
+            self, job, candidate, achievements, base_cv, target_email=None, **_kw
+        ):
+            return TailoredMaterials(
+                target_email=target_email or "custom@example.com",
+                cv_markdown="# CV",
+                cover_letter_markdown="# CL",
+                question_drafts=[
+                    FormQuestionDraft(
+                        question="Why Acme?",
+                        answer="Love Kotlin and Acme's mobile platform.",
+                    )
+                ],
+            )
+
+    class _StubPdf:
+        async def render_pdf(self, md, out_path, kind, forbidden_strings=None):
+            return cv_pdf if kind == "cv" else cl_pdf
+
+    class _StubBrowser:
+        async def fetch_page_text(self, url):
+            return "Acme Corp — Senior Android Engineer in Berlin"
+
+    service._llm = _StubLlm()  # type: ignore[assignment]
+    service._pdf = _StubPdf()  # type: ignore[assignment]
+    service._browser = _StubBrowser()  # type: ignore[assignment]
+
+    async def _no_qs(_url: str):
+        return []
+
+    monkeypatch.setattr("tg_apply_bot.pipeline.inspect_application_questions", _no_qs)
+    monkeypatch.setattr("tg_apply_bot.runner_service.inspect_application_questions", _no_qs)
+
+    code, created = await service.handle_request(
+        "POST",
+        "/prospects",
+        json.dumps(
+            {
+                "chat_id": 999,
+                "message_id": 12,
+                "raw_text": "https://boards.greenhouse.io/acme/jobs/12345",
+                "url": "https://boards.greenhouse.io/acme/jobs/12345",
+                "target_email": "alias@example.com",
+            }
+        ).encode(),
+    )
+    assert code == 201
+    pid = created["prospect_id"]
+
+    code, res = await service.handle_request(
+        "POST",
+        f"/prospects/{pid}/prepare_kit",
+        json.dumps({"track": "android"}).encode(),
+    )
+    assert code == 200
+    assert res["ok"] is True
+    job = res["job"]
+    assert job["source"] == "manual"
+    assert job["company"] == "Acme Corp"
+    assert job["title"] == "Senior Android Engineer"
+    assert job["location"] == "Berlin"
+    assert job["track"] == "android"
+    assert job["target_email"] == "alias@example.com"
+    assert job["prep_status"] == "ready"
+    assert job["cv_pdf_path"] == str(cv_pdf)
+    assert job["cover_letter_pdf_path"] == str(cl_pdf)
+    assert len(job["question_drafts"]) == 1
+    assert job["question_drafts"][0]["question"] == "Why Acme?"
+
+
+@pytest.mark.anyio
+async def test_pasted_link_apply_callback_uses_kit_flow(tmp_path: Path) -> None:
+    cfg = _make_cfg(tmp_path)
+    bot = TelegramApplyBot(cfg)
+    bot._has_topics_enabled = False
+
+    cv_pdf = tmp_path / "CV.pdf"
+    cl_pdf = tmp_path / "CL.pdf"
+    cv_pdf.write_bytes(b"%PDF-1.4 cv")
+    cl_pdf.write_bytes(b"%PDF-1.4 cl")
+
+    kit_job = {
+        "job_key": "manual_key_1",
+        "source": "manual",
+        "company": "Acme Corp",
+        "title": "Senior Android Engineer",
+        "url": "https://boards.greenhouse.io/acme/jobs/12345",
+        "track": "android",
+        "match_score": 100,
+        "target_email": "alias@example.com",
+        "cv_pdf_path": str(cv_pdf),
+        "cover_letter_pdf_path": str(cl_pdf),
+        "question_drafts": [
+            {"question": "Why Acme?", "answer": "Great mobile team."}
+        ],
+    }
+    bot._client = SimpleNamespace(
+        prepare_prospect_kit=AsyncMock(return_value={"ok": True, "job": kit_job})
+    )  # type: ignore[assignment]
+
+    sent_messages: list[dict] = []
+    sent_docs: list[dict] = []
+
+    class _FakeTgBot:
+        async def send_message(self, **kwargs):
+            sent_messages.append(kwargs)
+            return SimpleNamespace(message_id=len(sent_messages))
+
+        async def send_document(self, **kwargs):
+            sent_docs.append(kwargs)
+            return SimpleNamespace(message_id=100 + len(sent_docs))
+
+    deleted = False
+
+    async def _delete_msg():
+        nonlocal deleted
+        deleted = True
+
+    msg = SimpleNamespace(
+        chat_id=999,
+        chat=SimpleNamespace(type="private"),
+        message_id=50,
+        message_thread_id=None,
+        delete=_delete_msg,
+    )
+    query = SimpleNamespace(
+        data="apply:pid42:android",
+        message=msg,
+        from_user=SimpleNamespace(id=999),
+        answer=AsyncMock(),
+        edit_message_text=AsyncMock(),
+    )
+    update = SimpleNamespace(callback_query=query, effective_user=SimpleNamespace(id=999))
+    ctx = SimpleNamespace(bot=_FakeTgBot())
+
+    await bot.on_callback(update, ctx)
+    assert bot._tasks
+    await asyncio.gather(*list(bot._tasks))
+
+    bot._client.prepare_prospect_kit.assert_awaited_once_with("pid42", "android")
+    assert deleted is True
+    assert len(sent_docs) == 2
+    assert any("Application Kit: Acme Corp" in m["text"] for m in sent_messages)
+    assert all("Match `100/100`" not in m["text"] for m in sent_messages)
+    last_kb = sent_messages[-1]["reply_markup"]
+    cb_data = [btn.callback_data for row in last_kb.inline_keyboard for btn in row]
+    assert "dmark:manual_key_1:applied" in cb_data
+    assert "ddismiss:manual_key_1" in cb_data
+    assert "dkit_rerun:manual_key_1" in cb_data

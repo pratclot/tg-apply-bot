@@ -1486,7 +1486,11 @@ class TelegramApplyBot:
         url = job.get("url") or ""
         track = job.get("track") or "android"
         score = job.get("match_score")
-        score_part = f" · Match `{score}/100`" if score is not None else ""
+        score_part = (
+            f" · Match `{score}/100`"
+            if score is not None and job.get("source") != "manual"
+            else ""
+        )
         target_email = str(job.get("target_email") or "").strip()
         email_line = f"📧 Email: `{target_email}`\n" if target_email else ""
         cand = self._cfg.candidate
@@ -1502,13 +1506,14 @@ class TelegramApplyBot:
             if v:
                 quick_fill_lines.append(f"{label}: `{v}`")
         quick_fill_block = ("\n".join(quick_fill_lines) + "\n") if quick_fill_lines else ""
+        url_line = f"🔗 {url}" if url else ""
         summary = (
             f"📦 **Application Kit: {company} — {title}**\n"
             f"Track: `{track}`{score_part}\n"
             f"{email_line}"
             f"{quick_fill_block}"
-            f"🔗 {url}"
-        )
+            f"{url_line}"
+        ).rstrip()
         send_kw: dict = {"chat_id": chat_id}
         if thread_id is not None:
             send_kw["message_thread_id"] = thread_id
@@ -1846,7 +1851,15 @@ class TelegramApplyBot:
         except Exception:
             pass
 
-        task = asyncio.create_task(self._watch_run(context, pid, track, None))
+        task = asyncio.create_task(
+            self._deliver_prospect_kit(
+                context.bot,
+                self._cfg.telegram.owner_user_id,
+                None,
+                pid,
+                track,
+            )
+        )
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
 
@@ -2596,21 +2609,104 @@ class TelegramApplyBot:
         if action == "apply" and len(parts) == 3:
             pid, track = parts[1], parts[2]
             is_dm = bool(query.message and query.message.chat.type == "private")
-            await query.answer("Starting..." if is_dm else "Starting in your private DM...")
+            await query.answer(
+                "Preparing kit..." if is_dm else "Preparing kit in your private DM..."
+            )
+            wait_msg = None
             if query.message:
-                status_text = (
-                    f"⏳ Applying ({track})..."
-                    if is_dm
-                    else (
-                        f"⏳ **{self._cfg.candidate.name}** is applying ({track})...\n"
-                        "Live progress & page video/GIF sent privately in DM."
+                if is_dm:
+                    await query.edit_message_text(
+                        f"⏳ Preparing CV, Cover Letter, and form questions ({track})...",
                     )
-                )
-                await query.edit_message_text(status_text, parse_mode="Markdown")
+                    wait_msg = query.message
+                else:
+                    await query.edit_message_text(
+                        f"⏳ **{self._cfg.candidate.name}** is preparing a kit ({track})...\n"
+                        "CV, Cover Letter & question drafts sent privately in DM.",
+                        parse_mode="Markdown",
+                    )
 
-            task = asyncio.create_task(self._watch_run(context, pid, track, query.message))
+            chat_id = (
+                query.message.chat_id
+                if (query.message and is_dm)
+                else self._cfg.telegram.owner_user_id
+            )
+            thread_id = (
+                getattr(query.message, "message_thread_id", None)
+                if (query.message and is_dm)
+                else None
+            )
+            task = asyncio.create_task(
+                self._deliver_prospect_kit(
+                    context.bot,
+                    chat_id,
+                    thread_id,
+                    pid,
+                    track,
+                    wait_msg=wait_msg,
+                )
+            )
             self._tasks.add(task)
             task.add_done_callback(self._tasks.discard)
+
+    async def _deliver_prospect_kit(
+        self,
+        bot,
+        chat_id: int,
+        thread_id: int | None,
+        prospect_id: str,
+        track: str,
+        *,
+        wait_msg=None,
+    ) -> None:
+        send_kw: dict = {"chat_id": chat_id}
+        if thread_id is not None:
+            send_kw["message_thread_id"] = thread_id
+        if wait_msg is None:
+            wait_msg = await bot.send_message(
+                text=f"⏳ Preparing CV, Cover Letter, and form questions ({track})...",
+                **send_kw,
+            )
+        try:
+            res = await self._client.prepare_prospect_kit(prospect_id, track)
+            job = res.get("job") or {}
+            job_key = str(job.get("job_key") or "")
+            kit_thread_id = (
+                await self._ensure_kit_thread(bot, chat_id, job_key, job)
+                if job_key
+                else None
+            )
+            target_thread = kit_thread_id if kit_thread_id is not None else thread_id
+            await self._send_job_kit(bot, chat_id, job, thread_id=target_thread)
+            try:
+                await wait_msg.delete()
+            except Exception:
+                pass
+        except Exception as exc:
+            _kind, err_msg = _format_error_mediation_text(str(exc))
+            kit_err_kb = InlineKeyboardMarkup(
+                [
+                    [
+                        InlineKeyboardButton(
+                            f"🔄 Retry Kit ({track})",
+                            callback_data=f"apply:{prospect_id}:{track}",
+                        )
+                    ]
+                ]
+            )
+            try:
+                await wait_msg.edit_text(
+                    err_msg,
+                    reply_markup=kit_err_kb,
+                    parse_mode="Markdown",
+                )
+            except Exception:
+                await self._send_markdown_safe(
+                    bot,
+                    text=err_msg,
+                    reply_markup=kit_err_kb,
+                    **send_kw,
+                )
 
     async def _watch_run(
         self,

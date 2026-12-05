@@ -17,7 +17,11 @@ import httpx
 from tg_apply_bot import get_commit_message, get_version_banner
 from tg_apply_bot.config import BROWSER_DRIVERS, LLM_PROVIDERS, AppConfig, save_local_override
 from tg_apply_bot.discovery import DiscoveryService
-from tg_apply_bot.discovery.sources import is_aggregator_url, resolve_candidates_original_urls
+from tg_apply_bot.discovery.sources import (
+    is_aggregator_url,
+    make_job_key,
+    resolve_candidates_original_urls,
+)
 from tg_apply_bot.facades.base import build_target_email
 from tg_apply_bot.facades.browser_hermes import HermesBrowserApplicant
 from tg_apply_bot.facades.llm_agy import AgyTailoringProvider, fetch_agy_models, fetch_agy_usage
@@ -419,7 +423,13 @@ class RunnerService:
             }
         return job
 
-    async def _prepare_discovered_job(self, job_key: str, *, force: bool = False) -> dict:
+    async def _prepare_discovered_job(
+        self,
+        job_key: str,
+        *,
+        force: bool = False,
+        target_email: str | None = None,
+    ) -> dict:
         """Prepare CV, cover letter, and prose question drafts for a bank job."""
         job = self.store.get_discovered_job(job_key)
         if not job:
@@ -453,12 +463,13 @@ class RunnerService:
         self._prep_inflight[job_key] = fut
 
         self.store.set_discovered_prep_status(job_key, "preparing", prep_error="")
-        raw_text = (
-            f"{job['company']} — {job['title']} ({job.get('location') or 'Remote'})\n\n"
-            f"{job.get('description') or ''}"
-        )
+        header = " — ".join(p for p in (job.get("company"), job.get("title")) if p)
+        if header:
+            raw_text = f"{header} ({job.get('location') or 'Remote'})\n\n{job.get('description') or ''}"
+        else:
+            raw_text = str(job.get("description") or "")
         track = str(job.get("track") or "android")
-        resolved_email = self.store.get_target_email()
+        resolved_email = (target_email or "").strip() or self.store.get_target_email()
         if not resolved_email and "join.com" in str(job.get("url") or "").lower() and self._cfg.candidate.email_aliases:
             resolved_email = self._cfg.candidate.email_aliases[0]
 
@@ -471,7 +482,7 @@ class RunnerService:
         )
         tok = set_usage_context(
             source_type="prep",
-            label=f"{job['company']} — {job['title']}",
+            label=header or str(job.get("url") or job_key),
         )
         try:
             result = await pipeline.prepare_kit_only(
@@ -481,6 +492,14 @@ class RunnerService:
                 target_email=resolved_email or None,
             )
             drafts = [d.model_dump() for d in result.question_drafts]
+            meta_kw: dict[str, Any] = {}
+            if job.get("source") == "manual" or not str(job.get("company") or "").strip():
+                if result.job.company:
+                    meta_kw["company"] = result.job.company
+                if result.job.role:
+                    meta_kw["title"] = result.job.role
+                if result.job.location:
+                    meta_kw["location"] = result.job.location
             self.store.set_discovered_prep_status(
                 job_key,
                 "ready",
@@ -489,6 +508,7 @@ class RunnerService:
                 cover_letter_pdf_path=str(result.cover_letter_pdf_path or ""),
                 question_drafts=drafts,
                 prep_error="",
+                **meta_kw,
             )
             updated = self.store.get_discovered_job(job_key) or job
             if not fut.done():
@@ -503,6 +523,52 @@ class RunnerService:
         finally:
             reset_usage_context(tok)
             self._prep_inflight.pop(job_key, None)
+
+    async def _prepare_prospect_kit(
+        self,
+        prospect_id: str,
+        track: str,
+        target_email: str = "",
+    ) -> dict:
+        """Promote a manual pasted link/prospect into discovered_jobs and prepare its kit."""
+        prospect = self.store.get_prospect(prospect_id)
+        if not prospect:
+            raise LookupError(f"Prospect not found: {prospect_id}")
+        url = str(prospect.get("url") or "").strip()
+        raw_text = str(prospect.get("raw_text") or "").strip()
+        effective_email = (target_email or str(prospect.get("target_email") or "")).strip()
+        job_key = make_job_key(url, f"manual:{prospect_id}")
+        existing = self.store.get_discovered_job(job_key)
+        force = False
+        if existing:
+            if existing.get("track") != track:
+                self.store.update_discovered_track(job_key, track)
+                force = True
+            if effective_email and effective_email != str(existing.get("target_email") or "").strip():
+                force = True
+            if existing.get("status") == "dismissed":
+                self.store.mark_discovered_status(job_key, "alerted", prospect_id=prospect_id)
+                force = True
+        else:
+            self.store.upsert_discovered_job(
+                job_key=job_key,
+                source="manual",
+                external_id=prospect_id,
+                url=url,
+                company="",
+                title="",
+                location="",
+                description=raw_text,
+                track=track,
+                match_score=100,
+                match_reason="Manual link",
+            )
+            self.store.mark_discovered_status(job_key, "alerted", prospect_id=prospect_id)
+        return await self._prepare_discovered_job(
+            job_key,
+            force=force,
+            target_email=effective_email or None,
+        )
 
     async def _prep_worker_loop(self) -> None:
         """Background worker that auto-tailors matched bank jobs one at a time."""
@@ -952,6 +1018,22 @@ class RunnerService:
                     "prospect_id": pid,
                     "target_email": prospect["target_email"] if prospect else "",
                 }
+
+        if method == "POST" and path.startswith("/prospects/") and path.endswith("/prepare_kit"):
+            parts = path.strip("/").split("/")
+            if len(parts) == 3:
+                pid = parts[1]
+                track = str(payload.get("track") or "android")
+                target_email = str(payload.get("target_email") or "")
+                try:
+                    updated = await self._prepare_prospect_kit(
+                        pid, track, target_email=target_email
+                    )
+                except LookupError as exc:
+                    return 404, {"error": str(exc)}
+                except ValueError as exc:
+                    return 400, {"error": str(exc)}
+                return 200, {"ok": True, "job": updated}
 
         if method == "POST" and path == "/runs":
             pid = str(payload.get("prospect_id", ""))
@@ -1622,6 +1704,27 @@ class RunnerClient:
                 json={"force": force},
             )
             r.raise_for_status()
+            return r.json()
+
+    async def prepare_prospect_kit(
+        self,
+        prospect_id: str,
+        track: str,
+        target_email: str = "",
+    ) -> dict:
+        async with httpx.AsyncClient(timeout=240.0) as client:
+            r = await client.post(
+                f"{self._base_url}/prospects/{prospect_id}/prepare_kit",
+                json={"track": track, "target_email": target_email},
+            )
+            if r.status_code >= 400:
+                try:
+                    detail = r.json().get("error")
+                except Exception:
+                    detail = None
+                if detail:
+                    raise RuntimeError(str(detail))
+                r.raise_for_status()
             return r.json()
 
     async def mark_discovered_applied(self, job_key: str) -> dict:
